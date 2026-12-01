@@ -7,7 +7,7 @@ models, so the model itself uses no RAM/storage on this machine.
 Agent mode (-a / /agent) lets the model read, write and list files directly,
 via native tool-calling (cloud models) or a text protocol (local models).
 """
-import sys, os, json, re, subprocess, urllib.request, urllib.error, argparse, signal
+import sys, os, json, re, subprocess, tempfile, urllib.request, urllib.error, argparse, signal
 try:
     import readline  # arrow-key history + line editing in the REPL
 except Exception:
@@ -186,13 +186,34 @@ def tool_read_file(path):
         return data[:READ_CAP] + f"\n...[truncated at {READ_CAP} chars]"
     return data
 
+def _atomic_write(p, text):
+    """Write via temp file + fsync + os.replace so a crash never leaves a half-written file."""
+    d = os.path.dirname(os.path.abspath(p))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".yai-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            mode = os.stat(p).st_mode & 0o777
+        except FileNotFoundError:
+            mode = 0o644
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 def tool_write_file(path, content):
     p = _p(path)
     parent = os.path.dirname(p)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(content if content is not None else "")
+    _atomic_write(p, content if content is not None else "")
     return f"wrote {len(content or '')} bytes to {p}"
 
 def tool_edit_file(path, search, replace):
@@ -206,8 +227,7 @@ def tool_edit_file(path, search, replace):
     # 1) exact match (fast path)
     n = content.count(search)
     if n == 1:
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(content.replace(search, replace, 1))
+        _atomic_write(p, content.replace(search, replace, 1))
         return f"edited {p}: replaced 1 occurrence ({len(search)}b -> {len(replace)}b)"
     if n > 1:
         return f"error: search text matches {n} times; add more surrounding context to make it unique."
@@ -231,8 +251,7 @@ def tool_edit_file(path, search, replace):
         i = hits[0]
         new_lines = c_lines[:i] + replace.split("\n") + c_lines[i + k:]
         new_content = "\n".join(new_lines) + ("\n" if trailing_nl else "")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(new_content)
+        _atomic_write(p, new_content)
         return f"edited {p}: replaced 1 block (whitespace-tolerant match, {k} lines)"
     if len(hits) > 1:
         return f"error: search matches {len(hits)} places even ignoring whitespace; add more context."
@@ -451,7 +470,7 @@ def chat_once(cfg, messages, tools=None, stream=False):
 def stream_chat(cfg, messages):
     try:
         return chat_once(cfg, messages, stream=True)["content"]
-    except urllib.error.URLError as e:
+    except (urllib.error.URLError, OSError, ValueError) as e:  # OSError covers socket timeouts
         sys.stderr.write(f"\n{D}connection error: {e}. Is ollama running?{R}\n"); return ""
     except KeyboardInterrupt:
         print(f"{D}[interrupted]{R}"); return ""
@@ -469,7 +488,7 @@ def agent_turn(cfg, messages):
     for _ in range(MAX_STEPS):
         try:
             resp = chat_once(cfg, messages, tools=TOOLS, stream=False)
-        except urllib.error.URLError as e:
+        except (urllib.error.URLError, OSError, ValueError) as e:  # timeouts + bad JSON
             print(f"{D}connection error: {e}. Is ollama running?{R}"); return ""
         except KeyboardInterrupt:
             print(f"{D}[interrupted]{R}"); return ""

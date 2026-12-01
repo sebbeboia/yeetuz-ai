@@ -86,3 +86,12 @@ Smaller context = much faster replies + far less RAM.
 Defaults: embed=`nomic-embed-text`, gen=`qwen2.5-coder-abliterate:1.5b` (small/fast).
 Index lives at `~/.config/yeetuz-ai/oq_index.json`. Edit the `"cfg"` block there
 to change models, `top_k`, `ctx_char_budget`, `num_ctx`, `keep_alive`.
+
+## Tester
+
+```sh
+pip install pytest   # eneste avhengighet, kun for tester
+pytest -q tests
+```
+
+Dekker atomiske filskrivinger (`edit`/`write` kan ikke etterlate en halv fil) og at timeouts mot Ollama ikke krasjer REPL-en.
