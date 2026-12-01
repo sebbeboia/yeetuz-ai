@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=yai
+GenericName=AI coding agent
+Comment=YEETUZ-X terminal AI coding agent
+Exec=@INSTALL_DIR@/yai-launch.sh
+Icon=@INSTALL_DIR@/yai.svg
+Terminal=false
+Categories=Development;
+Keywords=ai;code;yeetuz;llm;assistant;
+StartupNotify=true

@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""
+oq - YEETUZ-X Ollama Query | targeted-context retriever for a local Ollama
+
+Idea: don't feed whole files to a RAM-starved CPU model. Index your files once
+(embeddings via nomic-embed-text), then for each question retrieve ONLY the few
+most relevant chunks and send a tiny prompt to the model. Smaller context ->
+much faster replies + far less RAM.
+
+Zero pip deps required (uses numpy if present, else pure-python cosine).
+Talks to the same local Ollama as yai.
+
+Usage:
+  oq index [PATH ...]        build/update the index (default: cwd)
+  oq "your question"         retrieve top chunks + answer with the model
+  oq -s "your question"      show retrieved context only, no generation
+  oq -k 8 -m MODEL "q..."    tune #chunks / pick model
+  oq status                  show index stats
+  oq forget PATH             drop a root from the index
+"""
+import sys, os, json, re, time, math, hashlib, argparse, urllib.request, urllib.error
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "yeetuz-ai")
+IDX_PATH = os.path.join(CFG_DIR, "oq_index.json")
+os.makedirs(CFG_DIR, exist_ok=True)
+
+DEFAULTS = {
+    "base_url": "http://localhost:11434",
+    "embed_model": "nomic-embed-text:latest",
+    # small + fast by default; bump to 7b if you want more quality
+    "gen_model": "huihui_ai/qwen2.5-coder-abliterate:1.5b-instruct-q4_K_M",
+    "top_k": 6,
+    "chunk_lines": 40,
+    "overlap_lines": 10,
+    "chunk_char_cap": 1600,
+    "ctx_char_budget": 6000,   # total chars of retrieved context sent to model
+    "num_ctx": 4096,
+    "keep_alive": "10m",
+    "temperature": 0.3,
+    "max_file_bytes": 800_000,
+}
+
+TEXT_EXT = {
+    ".txt",".md",".markdown",".rst",".py",".js",".ts",".jsx",".tsx",".go",".rs",
+    ".c",".h",".cpp",".hpp",".cc",".java",".rb",".php",".sh",".bash",".zsh",".fish",
+    ".sql",".html",".css",".scss",".json",".yaml",".yml",".toml",".ini",".cfg",
+    ".conf",".env",".xml",".lua",".pl",".ps1",".bat",".tf",".dockerfile",".mk",
+    ".gradle",".kt",".swift",".dart",".vue",".svelte",".r",".jl",".ex",".exs",
+}
+SKIP_DIRS = {".git","node_modules","__pycache__",".venv","venv",".mypy_cache",
+             ".pytest_cache","dist","build",".next",".cache","target",".idea",
+             ".gradle","vendor",".terraform"}
+
+try:
+    import numpy as np
+except Exception:
+    np = None
+
+
+# ---------- ollama http ----------
+def _post(cfg, path, payload, timeout=120, stream=False):
+    url = cfg["base_url"].rstrip("/") + path
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data,
+                                 headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def embed(cfg, text):
+    r = _post(cfg, "/api/embeddings",
+              {"model": cfg["embed_model"], "prompt": text,
+               "keep_alive": cfg["keep_alive"]}, timeout=120)
+    return json.loads(r.read().decode())["embedding"]
+
+
+def generate_stream(cfg, prompt, model):
+    payload = {
+        "model": model, "prompt": prompt, "stream": True,
+        "keep_alive": cfg["keep_alive"],
+        "options": {"temperature": cfg["temperature"], "num_ctx": cfg["num_ctx"]},
+    }
+    r = _post(cfg, "/api/generate", payload, timeout=600)
+    for line in r:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("response"):
+            yield obj["response"]
+        if obj.get("done"):
+            break
+
+
+# ---------- index ----------
+def load_index():
+    if os.path.exists(IDX_PATH):
+        try:
+            with open(IDX_PATH) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"cfg": dict(DEFAULTS), "roots": [], "files": {}, "chunks": []}
+
+
+def save_index(idx):
+    tmp = IDX_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(idx, f)
+    os.replace(tmp, IDX_PATH)
+
+
+def get_cfg(idx):
+    cfg = dict(DEFAULTS)
+    cfg.update(idx.get("cfg", {}))
+    return cfg
+
+
+def is_text(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in TEXT_EXT or os.path.basename(path).lower() in ("dockerfile","makefile"):
+        return True
+    return False
+
+
+def walk_files(root):
+    if os.path.isfile(root):
+        yield root
+        return
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in SKIP_DIRS and not d.startswith(".")
+                  or d in (".config",)]
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            if is_text(p):
+                yield p
+
+
+def chunk_text(text, cfg):
+    lines = text.splitlines()
+    step = max(1, cfg["chunk_lines"] - cfg["overlap_lines"])
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        block = lines[i:i + cfg["chunk_lines"]]
+        body = "\n".join(block).strip()
+        if body:
+            body = body[:cfg["chunk_char_cap"]]
+            out.append((i + 1, body))   # (start_line, text)
+        i += step
+    return out
+
+
+def file_sig(path):
+    st = os.stat(path)
+    return f"{int(st.st_mtime)}:{st.st_size}"
+
+
+def cmd_index(idx, cfg, paths):
+    roots = paths or [os.getcwd()]
+    roots = [os.path.abspath(p) for p in roots]
+    for r in roots:
+        if r not in idx["roots"]:
+            idx["roots"].append(r)
+
+    # collect current files under all known roots
+    wanted = {}
+    for r in idx["roots"]:
+        if not os.path.exists(r):
+            continue
+        for p in walk_files(r):
+            try:
+                if os.path.getsize(p) > cfg["max_file_bytes"]:
+                    continue
+                wanted[p] = file_sig(p)
+            except OSError:
+                continue
+
+    files = idx["files"]
+    # drop deleted / changed
+    changed, removed = [], []
+    for p in list(files.keys()):
+        if p not in wanted or files[p] != wanted[p]:
+            removed.append(p)
+            del files[p]
+    for p, sig in wanted.items():
+        if p not in files:
+            changed.append(p)
+
+    # keep chunks whose file is unchanged
+    idx["chunks"] = [c for c in idx["chunks"] if c["path"] in files]
+
+    if not changed:
+        print(f"index up to date · {len(files)} files · {len(idx['chunks'])} chunks")
+        save_index(idx)
+        return
+
+    total = len(changed)
+    done = 0
+    t0 = time.time()
+    for p in changed:
+        try:
+            with open(p, "r", errors="replace") as f:
+                text = f.read()
+        except Exception:
+            continue
+        for start, body in chunk_text(text, cfg):
+            try:
+                vec = embed(cfg, body)
+            except Exception as e:
+                print(f"\nembed failed on {p}: {e}", file=sys.stderr)
+                save_index(idx)
+                return
+            idx["chunks"].append({"path": p, "line": start,
+                                  "text": body, "vec": vec})
+        files[p] = wanted[p]
+        done += 1
+        sys.stdout.write(f"\rembedding {done}/{total} files "
+                         f"({len(idx['chunks'])} chunks)…")
+        sys.stdout.flush()
+    dt = time.time() - t0
+    print(f"\nindexed {done} files · {len(idx['chunks'])} chunks · {dt:.1f}s")
+    save_index(idx)
+
+
+# ---------- retrieval ----------
+def cosine_rank(qvec, chunks, k):
+    if not chunks:
+        return []
+    if np is not None:
+        M = np.array([c["vec"] for c in chunks], dtype="float32")
+        q = np.array(qvec, dtype="float32")
+        Mn = M / (np.linalg.norm(M, axis=1, keepdims=True) + 1e-9)
+        qn = q / (np.linalg.norm(q) + 1e-9)
+        scores = Mn @ qn
+        order = np.argsort(-scores)[:k]
+        return [(float(scores[i]), chunks[i]) for i in order]
+    # pure python fallback
+    def dot(a, b): return sum(x*y for x, y in zip(a, b))
+    qn = math.sqrt(dot(qvec, qvec)) + 1e-9
+    scored = []
+    for c in chunks:
+        v = c["vec"]
+        s = dot(qvec, v) / ((math.sqrt(dot(v, v)) + 1e-9) * qn)
+        scored.append((s, c))
+    scored.sort(key=lambda x: -x[0])
+    return scored[:k]
+
+
+def retrieve(idx, cfg, question, k):
+    if not idx["chunks"]:
+        return []
+    qvec = embed(cfg, question)
+    ranked = cosine_rank(qvec, idx["chunks"], k)
+    # apply char budget
+    out, used = [], 0
+    for score, c in ranked:
+        if used + len(c["text"]) > cfg["ctx_char_budget"] and out:
+            break
+        out.append((score, c))
+        used += len(c["text"])
+    return out
+
+
+def build_prompt(question, hits):
+    parts = ["Bruk KONTEKST under til å svare presist. Hvis svaret ikke finnes "
+             "i konteksten, si det kort.\n\n=== KONTEKST ==="]
+    for score, c in hits:
+        rel = os.path.relpath(c["path"])
+        parts.append(f"\n[{rel}:{c['line']}]\n{c['text']}")
+    parts.append("\n=== SLUTT KONTEKST ===\n")
+    parts.append(f"SPØRSMÅL: {question}\nSVAR:")
+    return "\n".join(parts)
+
+
+# ---------- commands ----------
+def cmd_ask(idx, cfg, question, k, model, show_only):
+    t0 = time.time()
+    hits = retrieve(idx, cfg, question, k)
+    if not hits:
+        print("index tom — kjør:  oq index <sti>", file=sys.stderr)
+        sys.exit(1)
+    dt = time.time() - t0
+    src = "  ".join(f"{os.path.relpath(c['path'])}:{c['line']}({s:.2f})"
+                    for s, c in hits)
+    print(f"\033[2m▸ {len(hits)} biter · {dt:.2f}s henting · {src}\033[0m",
+          file=sys.stderr)
+    prompt = build_prompt(question, hits)
+    if show_only:
+        print(prompt)
+        return
+    for tok in generate_stream(cfg, prompt, model):
+        sys.stdout.write(tok)
+        sys.stdout.flush()
+    print()
+
+
+def cmd_status(idx, cfg):
+    print("oq index")
+    print(f"  file:   {IDX_PATH}")
+    print(f"  roots:  {len(idx['roots'])}")
+    for r in idx["roots"]:
+        mark = "" if os.path.exists(r) else "  (mangler)"
+        print(f"    - {r}{mark}")
+    print(f"  files:  {len(idx['files'])}")
+    print(f"  chunks: {len(idx['chunks'])}")
+    print(f"  embed:  {cfg['embed_model']}")
+    print(f"  gen:    {cfg['gen_model']}")
+    print(f"  numpy:  {'yes' if np is not None else 'no (pure-python)'}")
+
+
+def cmd_forget(idx, cfg, path):
+    path = os.path.abspath(path)
+    idx["roots"] = [r for r in idx["roots"] if r != path]
+    before = len(idx["chunks"])
+    idx["chunks"] = [c for c in idx["chunks"]
+                     if not c["path"].startswith(path)]
+    idx["files"] = {p: s for p, s in idx["files"].items()
+                    if not p.startswith(path)}
+    save_index(idx)
+    print(f"glemte {path} · fjernet {before - len(idx['chunks'])} chunks")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="oq", add_help=True)
+    ap.add_argument("-k", type=int, help="antall biter å hente")
+    ap.add_argument("-m", "--model", help="generasjonsmodell")
+    ap.add_argument("-s", "--show", action="store_true",
+                    help="vis hentet kontekst, ikke generer")
+    ap.add_argument("args", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+
+    idx = load_index()
+    cfg = get_cfg(idx)
+    argv = a.args
+
+    if argv and argv[0] == "index":
+        cmd_index(idx, cfg, argv[1:])
+        return
+    if argv and argv[0] == "status":
+        cmd_status(idx, cfg)
+        return
+    if argv and argv[0] == "forget":
+        if len(argv) < 2:
+            print("bruk: oq forget <sti>", file=sys.stderr); sys.exit(1)
+        cmd_forget(idx, cfg, argv[1])
+        return
+
+    question = " ".join(argv).strip()
+    if not question:
+        ap.print_help()
+        return
+    k = a.k or cfg["top_k"]
+    model = a.model or cfg["gen_model"]
+    try:
+        cmd_ask(idx, cfg, question, k, model, a.show)
+    except urllib.error.URLError as e:
+        print(f"Ollama-feil: {e}  (kjører den på {cfg['base_url']}?)",
+              file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print()
+
+
+if __name__ == "__main__":
+    main()
